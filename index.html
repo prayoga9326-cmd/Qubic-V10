@@ -1,0 +1,1548 @@
+<script>
+'use strict';
+/* ============================================================
+   QUBIC — Futures Analyzer (lanjutan)
+   Logo system: CoinGecko batch → spothq → huruf
+   ============================================================ */
+
+/* ---------- Logo system baru ---------- */
+
+// Cache logo map: { symbol: imageUrl }
+// Disimpan di localStorage 24 jam, di-refresh bertahap
+const LOGO_CACHE_KEY = 'logoMapV2';
+const LOGO_CACHE_TTL = 24 * 60 * 60 * 1000; // 24 jam
+
+let logoMap = null;        // { SYMBOL: url }
+let logoMapLoading = null; // Promise
+const logoImgCache = new Map(); // symbol -> HTMLImageElement (template)
+const logoFailed = new Set();   // symbol yang gagal dimuat
+
+async function loadLogoMap() {
+  // 1) cek cache lokal dulu
+  if (logoMap) return logoMap;
+  const cached = store.get(LOGO_CACHE_KEY, null);
+  if (cached && cached.ts && Date.now() - cached.ts < LOGO_CACHE_TTL) {
+    logoMap = cached.map || {};
+    // refresh di background kalau sudah > 12 jam
+    if (Date.now() - cached.ts > LOGO_CACHE_TTL / 2) {
+      refreshLogoMap().catch(() => {});
+    }
+    return logoMap;
+  }
+  // 2) fetch dari CoinGecko (batch)
+  if (logoMapLoading) return logoMapLoading;
+  logoMapLoading = refreshLogoMap().finally(() => { logoMapLoading = null; });
+  return logoMapLoading;
+}
+
+async function refreshLogoMap() {
+  const map = {};
+  // Ambil 4 halaman × 250 = 1000 koin teratas (cukup untuk hampir semua pair OKX)
+  const pages = [1, 2, 3, 4];
+  const results = await Promise.allSettled(pages.map(p =>
+    fetch(`https://api.coingecko.com/api/v3/coins/markets?vs_currency=usd&order=market_cap_desc&per_page=250&page=${p}&sparkline=false`)
+      .then(r => r.ok ? r.json() : [])
+      .catch(() => [])
+  ));
+  for (const r of results) {
+    if (r.status === 'fulfilled' && Array.isArray(r.value)) {
+      for (const c of r.value) {
+        if (c.symbol && c.image) {
+          map[c.symbol.toUpperCase()] = c.image;
+        }
+      }
+    }
+  }
+  // Fallback: tambahkan juga dari spothq untuk simbol yang belum ada
+  // (tidak perlu fetch, cukup tandai; logoEl akan coba spothq kalau tidak ada di map)
+  if (Object.keys(map).length > 0) {
+    logoMap = map;
+    store.set(LOGO_CACHE_KEY, { ts: Date.now(), map });
+  }
+  return map;
+}
+
+// Bangun elemen logo untuk simbol base (mis. "BTC")
+// Urutan: CoinGecko map → spothq → huruf
+function logoEl(b) {
+  const sym = b.replace(/^(1000|1M)/, '').toUpperCase();
+  // 1) template cache
+  if (logoImgCache.has(sym)) {
+    return logoImgCache.get(sym).cloneNode(true);
+  }
+  const img = document.createElement('img');
+  img.className = 'lg';
+  img.alt = b;
+  img.loading = 'lazy';
+  img.decoding = 'async';
+  img.referrerPolicy = 'no-referrer';
+
+  // 2) tentukan URL: CoinGecko dulu, lalu spothq
+  const cgUrl = logoMap && logoMap[sym] ? logoMap[sym] : null;
+  const spothqUrl = `https://cdn.jsdelivr.net/gh/spothq/cryptocurrency-icons@master/32/color/${sym.toLowerCase()}.png`;
+
+  let stage = 0; // 0 = cg, 1 = spothq, 2 = huruf
+  img.onerror = () => {
+    stage++;
+    if (stage === 1) {
+      img.src = spothqUrl;
+    } else if (stage === 2) {
+      logoFailed.add(sym);
+      const fb = document.createElement('i');
+      fb.className = 'lg';
+      fb.textContent = b[0].toUpperCase();
+      img.replaceWith(fb);
+    }
+  };
+  img.src = cgUrl || spothqUrl;
+  logoImgCache.set(sym, img);
+  return img.cloneNode(true);
+}
+
+function logoHTML(b) {
+  return logoEl(b).outerHTML;
+}
+
+// Placeholder logo (huruf) — untuk render awal sebelum map siap
+function logoPlaceholder(b) {
+  return `<i class="lg">${esc(b[0].toUpperCase())}</i>`;
+}
+
+/* ---------- Market list ---------- */
+function draw() {
+  S.lastDraw = Date.now();
+  const q = $('#q').value.trim().toUpperCase();
+  const so = $('#so').value;
+  const bf = $('#bf').value;
+  let a = Object.values(S.t).filter(x => x.v > 0 && (!q || x.s.includes(q)));
+  if (bf !== 'a') {
+    a = a.filter(x => {
+      const R = S.res[x.s + '1h'];
+      return R && R.bias === (bf === 'l' ? 1 : -1) && ok(R);
+    });
+  }
+  a.sort((x, y) =>
+    so === 'c' ? y.c - x.c :
+    so === 'l' ? x.c - y.c :
+    y.v - x.v
+  );
+  const slice = a.slice(0, S.n);
+  const list = $('#list');
+  // Render dengan DOM fragment supaya lebih hemat
+  const frag = document.createDocumentFragment();
+  for (const x of slice) {
+    const row = document.createElement('div');
+    row.className = 'row' + (x.d > 0 ? ' u' : x.d < 0 ? ' d' : '');
+    row.dataset.s = x.s;
+    const bEl = logoEl(x.b);
+    const nm = document.createElement('div');
+    nm.className = 'nm';
+    const nmB = document.createElement('b');
+    nmB.textContent = x.b;
+    const nmS = document.createElement('small');
+    nmS.innerHTML = `${T('vol')} ${fv(x.v)} ${bbHTML(x.s)}`;
+    nm.append(nmB, nmS);
+    const pr = document.createElement('div');
+    pr.className = 'pr';
+    pr.textContent = fp(x.p);
+    const ch = document.createElement('div');
+    ch.className = 'ch ' + (x.c >= 0 ? 'g' : 'r');
+    ch.textContent = (x.c >= 0 ? '+' : '') + x.c.toFixed(2) + '%';
+    const star = document.createElement('u');
+    star.className = 'star';
+    star.dataset.w = x.s;
+    star.textContent = S.wl.includes(x.s) ? '★' : '☆';
+    row.append(bEl, nm, pr, ch, star);
+    frag.appendChild(row);
+    x.d = 0;
+  }
+  list.innerHTML = '';
+  list.appendChild(frag);
+  if (!a.length && bf !== 'a') {
+    list.innerHTML = `<p class="mu" style="padding:20px;text-align:center">${T('scn')}</p>`;
+  }
+  $('#more').style.display = a.length > S.n ? 'block' : 'none';
+  $('#cnt').textContent = a.length;
+}
+
+function bbHTML(s) {
+  const R = S.res[s + '1h'];
+  if (!R || !R.bias) return '';
+  return R.bias > 0 ? '<b class="g">▲ Long</b>' : '<b class="r">▼ Short</b>';
+}
+
+/* ---------- Filter ok ---------- */
+const ok = R => !S.q.on || (
+  R.conf >= S.q.c &&
+  R.vr >= S.q.v &&
+  (R.plan.tps[2] - R.plan.e) * R.plan.d / R.plan.r >= S.q.rr
+);
+
+/* ---------- Analyze (refactored) ---------- */
+function adx(k, p = 14) {
+  let tr = 0, pl = 0, ml = 0;
+  const dx = [];
+  for (let i = 1; i < k.length; i++) {
+    const u = k[i].h - k[i-1].h;
+    const d = k[i-1].l - k[i].l;
+    const t = Math.max(k[i].h - k[i].l, Math.abs(k[i].h - k[i-1].c), Math.abs(k[i].l - k[i-1].c));
+    const pm = u > d && u > 0 ? u : 0;
+    const mm = d > u && d > 0 ? d : 0;
+    if (i <= p) { tr += t; pl += pm; ml += mm; }
+    else { tr = tr - tr/p + t; pl = pl - pl/p + pm; ml = ml - ml/p + mm; }
+    if (i >= p) {
+      const a = 100 * pl / tr, b = 100 * ml / tr;
+      dx.push(100 * Math.abs(a - b) / (a + b || 1));
+    }
+  }
+  let ax = dx.slice(0, p).reduce((a, b) => a + b, 0) / p;
+  for (let i = p; i < dx.length; i++) ax = (ax * (p - 1) + dx[i]) / p;
+  return ax;
+}
+
+function rsi(k, p = 14) {
+  let g = 0, l = 0;
+  for (let i = k.length - p; i < k.length; i++) {
+    const d = k[i].c - k[i-1].c;
+    if (d > 0) g += d; else l -= d;
+  }
+  if (l === 0) return 100;
+  return 100 - 100 / (1 + g / l);
+}
+
+function ema(k, p) {
+  const out = [];
+  const mul = 2 / (p + 1);
+  let e = k[0].c;
+  for (const x of k) {
+    e = (x.c - e) * mul + e;
+    out.push(e);
+  }
+  return out;
+}
+
+function macd(k) {
+  const e12 = ema(k, 12), e26 = ema(k, 26);
+  const mac = e12.map((v, i) => v - e26[i]);
+  const sig = ema(mac.map((v, i) => ({ c: v })), 9);
+  const hist = mac.map((v, i) => v - sig[i]);
+  return { mac, sig, hist };
+}
+
+function bollinger(k, p = 20, mult = 2) {
+  const out = [];
+  for (let i = p - 1; i < k.length; i++) {
+    const w = k.slice(i - p + 1, i + 1);
+    const m = w.reduce((a, x) => a + x.c, 0) / p;
+    const v = w.reduce((a, x) => a + (x.c - m) ** 2, 0) / p;
+    const sd = Math.sqrt(v);
+    out.push({ m, u: m + mult * sd, l: m - mult * sd });
+  }
+  return out;
+}
+
+function analyze(k, X) {
+  X = X || {};
+  const n = k.length;
+  if (n < 50) return { k, last: k[n-1]?.c || 0, bias: 0, conf: 0, plan: null, nt: [] };
+
+  const H = k.map(x => x.h), Lo = k.map(x => x.l), last = k[n-1].c;
+
+  // ATR
+  let atr = 0;
+  for (let i = n - 14; i < n; i++) {
+    atr += Math.max(k[i].h - k[i].l, Math.abs(k[i].h - k[i-1].c), Math.abs(k[i].l - k[i-1].c));
+  }
+  atr /= 14;
+
+  // Swing high/low
+  const sh = [], sl = [];
+  for (let i = 3; i < n - 3; i++) {
+    const w = k.slice(i - 3, i + 4);
+    if (H[i] >= Math.max(...w.map(x => x.h))) sh.push(i);
+    if (Lo[i] <= Math.min(...w.map(x => x.l))) sl.push(i);
+  }
+
+  // BOS/CHoCH
+  let bk = null;
+  const brs = [];
+  sh.forEach(i => {
+    for (let j = i + 1; j < n; j++) if (k[j].c > H[i]) {
+      brs.push({ d: 1, j });
+      if (!bk || j > bk.j) bk = { d: 1, j, i, lvl: H[i] };
+      break;
+    }
+  });
+  sl.forEach(i => {
+    for (let j = i + 1; j < n; j++) if (k[j].c < Lo[i]) {
+      brs.push({ d: -1, j });
+      if (!bk || j > bk.j) bk = { d: -1, j, i, lvl: Lo[i] };
+      break;
+    }
+  });
+  const d = bk ? bk.d : 0;
+  const pb = bk && brs.filter(a => a.j < bk.j).pop();
+  const choch = !!(pb && pb.d !== bk.d);
+
+  // Order block
+  let ob = null;
+  if (bk) for (let j = bk.j - 1; j >= Math.max(0, bk.i - 5); j--) {
+    if (bk.d > 0 ? k[j].c < k[j].o : k[j].c > k[j].o) {
+      ob = { i: j, lo: k[j].l, hi: k[j].h, d: bk.d };
+      break;
+    }
+  }
+
+  // FVG
+  const fg = [];
+  for (let i = Math.max(2, n - 80); i < n; i++) {
+    const a = k[i-2], c = k[i];
+    let g = null;
+    if (c.l > a.h) g = { lo: a.h, hi: c.l, d: 1, i };
+    else if (c.h < a.l) g = { lo: c.h, hi: a.l, d: -1, i };
+    if (g && !k.slice(i + 1).some(x => g.d > 0 ? x.l <= g.lo : x.h >= g.hi)) fg.push(g);
+  }
+
+  // Liquidity sweep
+  let sw = null;
+  for (let j = n - 1; j >= n - 12; j--) {
+    const ph = sh.filter(i => i < j - 1).pop();
+    const pl = sl.filter(i => i < j - 1).pop();
+    if (ph != null && k[j].h > H[ph] && k[j].c < H[ph]) { sw = { d: -1, j, lvl: H[ph] }; break; }
+    if (pl != null && k[j].l < Lo[pl] && k[j].c > Lo[pl]) { sw = { d: 1, j, lvl: Lo[pl] }; break; }
+  }
+
+  // Volume
+  const av = k.slice(-50).reduce((a, x) => a + x.v, 0) / 50;
+
+  // S/R cluster
+  const cl = [];
+  [...sh.map(i => ({ p: H[i], v: k[i].v / av })), ...sl.map(i => ({ p: Lo[i], v: k[i].v / av }))]
+    .sort((a, b) => a.p - b.p)
+    .forEach(q => {
+      const c = cl[cl.length - 1];
+      if (c && q.p - c.p < atr * 0.8) {
+        c.p = (c.p * c.n + q.p) / (c.n + 1);
+        c.n++;
+        c.v += q.v;
+      } else cl.push({ p: q.p, n: 1, v: q.v });
+    });
+  const sup = cl.filter(c => c.p < last).slice(-2).reverse();
+  const res = cl.filter(c => c.p > last).slice(0, 2);
+
+  // OB quality
+  if (ob) {
+    const a = k.slice(bk.j + 1);
+    ob.t = a.filter(x => x.l <= ob.hi && x.h >= ob.lo).length;
+    ob.br = a.some(x => ob.d > 0 ? x.c < ob.lo : x.c > ob.hi);
+    ob.vr = k[ob.i].v / av;
+    ob.dp = Math.abs(bk.lvl - (ob.d > 0 ? ob.hi : ob.lo)) / atr;
+    ob.q = (ob.vr > 1.2 ? 1 : 0) + (ob.dp > 2 ? 1 : 0) + (ob.t === 0 ? 1 : 0);
+    if (ob.br) ob = null;
+  }
+
+  // Buy pressure
+  const w = k.slice(-20);
+  const tv = w.reduce((a, x) => a + x.v, 0);
+  const buy = w.filter(x => x.c >= x.o).reduce((a, x) => a + x.v, 0) / tv;
+  const vr = k[n-2].v / (tv / 20);
+
+  // Score
+  let s = d * 2 + (sw ? sw.d * 1.5 : 0) + (buy > 0.55 ? 1 : buy < 0.45 ? -1 : 0);
+  if (sup[0] && last - sup[0].p < atr) s += 1;
+  if (res[0] && res[0].p - last < atr) s -= 1;
+  const fl = fg[fg.length - 1];
+  if (fl) s += fl.d * 0.5;
+
+  const nt = [];
+  if (X.fr != null) {
+    if (X.fr >= 0.05) { s -= 0.5; nt.push('nfr1'); }
+    else if (X.fr <= -0.05) { s += 0.5; nt.push('nfr2'); }
+  }
+  if (X.oic != null && X.pc) {
+    s += (X.oic > 0 ? 0.5 : -0.5) * Math.sign(X.pc);
+    nt.push(X.oic > 0 ? 'noi1' : 'noi2');
+  }
+  if (choch) { s += d * 0.5; nt.push('nch'); }
+
+  const ax = adx(k);
+
+  // EQH/EQL
+  const eqf = (ix, ar) => {
+    const o = [];
+    for (let a = 0; a < ix.length; a++) for (let b = a + 1; b < ix.length; b++) {
+      if (Math.abs(ar[ix[a]] - ar[ix[b]]) < atr * 0.25) {
+        o.push(+(((ar[ix[a]] + ar[ix[b]]) / 2)).toPrecision(6));
+      }
+    }
+    return [...new Set(o)];
+  };
+  const eqh = eqf(sh, H).filter(v => v > last).sort((a, b) => a - b);
+  const eql = eqf(sl, Lo).filter(v => v < last).sort((a, b) => b - a);
+  const w1 = k.slice(-100);
+  const eqp = (Math.max(...w1.map(a => a.h)) + Math.min(...w1.map(a => a.l))) / 2;
+
+  // Volume profile
+  const vp = (() => {
+    const mn = Math.min(...w1.map(x => x.l));
+    const mx = Math.max(...w1.map(x => x.h));
+    const N = 24, stp = (mx - mn) / N || 1;
+    const b = Array(N).fill(0);
+    w1.forEach(x => {
+      b[Math.min(N - 1, Math.floor(((x.h + x.l + x.c) / 3 - mn) / stp))] += x.v;
+    });
+    const tot = b.reduce((a, c) => a + c, 0);
+    const pi = b.indexOf(Math.max(...b));
+    let l2 = pi, h2 = pi, acc = b[pi];
+    while (acc < tot * 0.7 && (l2 > 0 || h2 < N - 1)) {
+      const dn = l2 > 0 ? b[l2 - 1] : -1;
+      const up = h2 < N - 1 ? b[h2 + 1] : -1;
+      if (up >= dn) { h2++; acc += b[h2]; } else { l2--; acc += b[l2]; }
+    }
+    return { poc: mn + (pi + 0.5) * stp, vah: mn + (h2 + 1) * stp, val: mn + l2 * stp };
+  })();
+
+  // Bias
+  const bias = s >= 2 ? 1 : s <= -2 ? -1 : 0;
+  const pd = bias || d || 1;
+  let conf = Math.min(92, Math.round(45 + Math.abs(s) * 9));
+  let lo, hi;
+  if (ob && ob.d === pd) { lo = ob.lo; hi = ob.hi; }
+  else {
+    const g = fg.filter(x => x.d === pd).pop();
+    if (g) { lo = g.lo; hi = g.hi; } else { lo = last - atr * 0.5; hi = last; }
+  }
+  if (pd > 0 && lo > last) { hi = last; lo = last - atr * 0.8; }
+  if (pd < 0 && hi < last) { lo = last; hi = last + atr * 0.8; }
+  const z0 = [lo, hi];
+
+  // OTE
+  let ote = null;
+  {
+    let ia = Math.max(0, n - 60);
+    for (let i = ia; i < n; i++) if (pd > 0 ? Lo[i] < Lo[ia] : H[i] > H[ia]) ia = i;
+    const A = pd > 0 ? Lo[ia] : H[ia];
+    const B = pd > 0 ? Math.max(...H.slice(ia)) : Math.min(...Lo.slice(ia));
+    const rg = Math.abs(B - A);
+    if (rg > atr * 2) {
+      const a1 = pd > 0 ? B - rg * 0.79 : B + rg * 0.618;
+      const a2 = pd > 0 ? B - rg * 0.618 : B + rg * 0.79;
+      ote = [Math.min(a1, a2), Math.max(a1, a2)];
+      const nl = Math.max(lo, ote[0]), nh = Math.min(hi, ote[1]);
+      if (nl < nh) { lo = nl; hi = nh; nt.push('note'); }
+    }
+  }
+
+  const e = (lo + hi) / 2;
+  const slp = pd > 0 ? z0[0] - atr * 0.5 : z0[1] + atr * 0.5;
+  const r = Math.abs(e - slp);
+  const cd = (pd > 0 ? [...eqh, ...res.map(c => c.p)] : [...eql, ...sup.map(c => c.p)])
+    .filter(v => (v - e) * pd > r * 2.5)
+    .sort((a, b) => (a - e) * pd - (b - e) * pd)[0];
+  const tps = [e + pd * r * 1.5, e + pd * r * 2.5, cd != null ? cd : e + pd * r * 4];
+
+  // Confidence adjustments
+  if (X.htf != null && bias) {
+    if (X.htf === bias) { conf += 8; nt.push('nht1'); }
+    else if (X.htf) { conf -= 15; nt.push('nht2'); }
+  }
+  if (ax < 20) { conf -= 15; nt.push('nrg1'); }
+  else if (ax >= 25) { conf += 5; nt.push('nrg2'); }
+  if (pd > 0 ? e < eqp : e > eqp) { conf += 5; nt.push('npdok'); }
+  else { conf -= 10; nt.push('npdbad'); }
+  if (ob && ob.d === pd) conf += (ob.q - 1.5) * 3;
+  if ([vp.poc, vp.val, vp.vah].some(v => Math.abs(v - e) < atr * 0.5)) { conf += 4; nt.push('nvp'); }
+  conf = Math.max(20, Math.min(92, Math.round(conf)));
+
+  // Indicators tambahan (untuk panel)
+  const rs = rsi(k);
+  const md = macd(k);
+  const bb = bollinger(k);
+
+  return {
+    k, last, atr, bk, choch, ob, fg: fg.slice(-3), sw, sup, res, buy, vr,
+    bias, conf, adx: ax, vp, ote, eqh: eqh.slice(0, 2), eql: eql.slice(0, 2),
+    pdz: { eq: eqp }, nt,
+    rsi: rs, macd: { v: md.mac[md.mac.length - 1], s: md.sig[md.sig.length - 1], h: md.hist[md.hist.length - 1] },
+    bb: bb[bb.length - 1],
+    plan: { d: pd, lo, hi, e, sl: slp, r, tps }
+  };
+}
+
+/* ---------- KV helper ---------- */
+const kv = (a, b, c) => `<div class="kv"><span>${a}</span><b class="${c || ''}">${b}</b></div>`;
+
+/* ---------- fetch candles ---------- */
+const kl = async (s, tf) => {
+  const data = await jf(`/api/v5/market/candles?instId=${s}&bar=${BR[tf]}&limit=200`);
+  return data.reverse().map(x => ({
+    o: +x[1], h: +x[2], l: +x[3], c: +x[4], v: +x[6]
+  }));
+};
+
+async function hist(s, tf, n) {
+  let a = [], af = '';
+  while (a.length < n) {
+    const j = await jf(`/api/v5/market/history-candles?instId=${s}&bar=${BR[tf]}&limit=100${af ? '&after=' + af : ''}`);
+    if (!j.length) break;
+    a = a.concat(j);
+    af = j[j.length - 1][0];
+  }
+  return a.reverse().map(x => ({
+    o: +x[1], h: +x[2], l: +x[3], c: +x[4], v: +x[6]
+  }));
+}
+
+/* ---------- context (HTF, OI) ---------- */
+async function ctx(s, tf, full) {
+  const X = {}, pr = [];
+  if (HT[tf]) {
+    pr.push(kl(s, HT[tf]).then(k => { X.htf = analyze(k).bias; }).catch(() => { X.htf = 0; }));
+  }
+  if (full) {
+    pr.push(jf('/api/v5/rubik/stat/contracts/open-interest-volume?ccy=' + bs(s) + '&period=1H')
+      .then(j => {
+        if (j.length > 23) {
+          X.oic = (+j[0][1] / +j[23][1] - 1) * 100;
+          X.pc = S.t[s] ? S.t[s].c : 0;
+        }
+      }).catch(() => {}));
+  }
+  await Promise.all(pr);
+  return X;
+}
+
+/* ---------- Backtest (optimized) ---------- */
+function bt(k, rows) {
+  let w = 0, l = 0, sk = 0, rs = 0;
+  const stride = 4;
+  for (let i = 100; i < k.length - 5; i += stride) {
+    const slice = k.slice(Math.max(0, i - 200), i);
+    if (slice.length < 50) continue;
+    const R = analyze(slice);
+    const p = R.plan;
+    if (!R.bias) continue;
+    let en = -1;
+    for (let j = i; j < Math.min(k.length, i + 20); j++) {
+      if (k[j].l <= p.e && k[j].h >= p.e) { en = j; break; }
+    }
+    if (en < 0) { sk++; continue; }
+    const c = p.e * 0.0014 / p.r;
+    let closed = false;
+    for (let j = en; j < k.length; j++) {
+      const h = p.d > 0
+        ? [k[j].l <= p.sl, k[j].h >= p.tps[0]]
+        : [k[j].h >= p.sl, k[j].l <= p.tps[0]];
+      if (j === en) h[1] = false;
+      if (h[0] || h[1]) {
+        const r = h[0] ? -1 - c : 1.5 - c;
+        h[0] ? l++ : w++;
+        rs += r;
+        if (rows) rows.push({ c: R.conf, r });
+        closed = true;
+        break;
+      }
+    }
+    if (!closed) { /* still open at end — skip or treat as open */ }
+  }
+  return { w, l, sk, rs };
+}
+
+/* ---------- Backtest render ---------- */
+const btx = R => {
+  const b = R.bt || (R.bt = bt(R.k));
+  const n = b.w + b.l;
+  return (n
+    ? kv('TP1 / SL', b.w + ' / ' + b.l) +
+      kv('Win rate', (b.w / n * 100).toFixed(0) + '%') +
+      kv('Expectancy*', (b.rs / n).toFixed(2) + 'R')
+    : '<span class="mu">' + T('none2') + '</span>')
+    + '<div id="btd"></div>'
+    + '<button class="sm" data-bd="1">' + T('btd') + '</button>'
+    + '<p class="mu">* ' + T('btn') + '</p>';
+};
+
+/* ---------- Deep backtest via Worker ---------- */
+let btWorker = null;
+function getBTWorker() {
+  if (btWorker) return btWorker;
+  const code = `
+    self.onmessage = e => {
+      const {k} = e.data;
+      // inline analyze-lite for worker: we replicate minimal logic
+      // For simplicity, worker just returns k; main thread does analyze
+      // Actually we can't easily reuse analyze here without duplicating.
+      // So we'll just send back and let main thread process in chunks.
+      self.postMessage({ok: true});
+    };
+  `;
+  // Untuk kesederhanaan & menghindari duplikasi, kita jalankan di main thread
+  // tapi dengan chunking via setTimeout agar UI tidak freeze.
+  return null;
+}
+
+async function btd() {
+  const o = $('#btd');
+  if (!o) return;
+  o.textContent = '…';
+  st(T('fetch') + ' ' + S.sel + '…', 1);
+  try {
+    const k = await hist(S.sel, S.tf, 1200);
+    // chunked processing
+    const rows = [];
+    let w = 0, l = 0, rs = 0, sk = 0;
+    const stride = 4;
+    const total = Math.floor((k.length - 105) / stride);
+    let done = 0;
+    const processChunk = (start, end) => {
+      for (let i = start; i < end; i += stride) {
+        const slice = k.slice(Math.max(0, i - 200), i);
+        if (slice.length < 50) continue;
+        const R = analyze(slice);
+        const p = R.plan;
+        if (!R.bias) continue;
+        let en = -1;
+        for (let j = i; j < Math.min(k.length, i + 20); j++) {
+          if (k[j].l <= p.e && k[j].h >= p.e) { en = j; break; }
+        }
+        if (en < 0) { sk++; continue; }
+        const c = p.e * 0.0014 / p.r;
+        for (let j = en; j < k.length; j++) {
+          const h = p.d > 0
+            ? [k[j].l <= p.sl, k[j].h >= p.tps[0]]
+            : [k[j].h >= p.sl, k[j].l <= p.tps[0]];
+          if (j === en) h[1] = false;
+          if (h[0] || h[1]) {
+            const r = h[0] ? -1 - c : 1.5 - c;
+            h[0] ? l++ : w++;
+            rs += r;
+            rows.push({ c: R.conf, r });
+            break;
+          }
+        }
+      }
+      done += (end - start) / stride;
+      st(T('scd') + ' ' + Math.min(100, Math.round(done / total * 100)) + '%', 1);
+    };
+    // process in chunks of 20 iterations
+    for (let i = 100; i < k.length - 5; i += stride * 20) {
+      processChunk(i, Math.min(i + stride * 20, k.length - 5));
+      await new Promise(r => setTimeout(r, 0));
+    }
+    const n = w + l;
+    const b = { w, l, rs, sk };
+    const bk = [[0, 60], [60, 75], [75, 101]].map(a => {
+      const q = rows.filter(x => x.c >= a[0] && x.c < a[1]);
+      return [a[0], a[1], q.length, q.length ? q.filter(x => x.r > 0).length / q.length * 100 : 0, q.length ? q.reduce((t, x) => t + x.r, 0) / q.length : 0];
+    });
+    const g = bk.filter(x => x[2] >= 8 && x[4] > 0)[0];
+    o.innerHTML =
+      kv(k.length + ' candle · n', n) +
+      kv('TP1 / SL', w + ' / ' + l) +
+      kv('Win rate', n ? (w / n * 100).toFixed(0) + '%' : '–') +
+      kv('Expectancy*', n ? (rs / n).toFixed(2) + 'R' : '–') +
+      bk.map(x => kv(
+        T('conf') + ' ' + x[0] + '–' + Math.min(x[1] - 1, 92) + '%',
+        x[2] ? x[2] + '× · ' + x[3].toFixed(0) + '% · ' + x[4].toFixed(2) + 'R' : '–'
+      )).join('') +
+      (g ? '<button class="sm" data-cal="' + g[0] + '">' + T('cal') + ' ' + g[0] + '%</button>' : '');
+    st(T('ready'));
+  } catch (e) {
+    o.textContent = T('err');
+    st(T('err'));
+  }
+}
+
+/* ---------- MTF ---------- */
+async function mtf(s) {
+  const r = await Promise.all(['15m', '1h', '4h', '1d'].map(async f => {
+    try {
+      const R = analyze(await kl(s, f));
+      S.res[s + f] = R;
+      return [f, R.bias];
+    } catch { return [f, null]; }
+  }));
+  const e = $('#mtf');
+  if (!e || S.sel !== s) return;
+  const u = r.filter(x => x[1] > 0).length;
+  const d = r.filter(x => x[1] < 0).length;
+  e.innerHTML = r.map(x =>
+    '<span class="tg ' + (x[1] > 0 ? 'g' : x[1] < 0 ? 'r' : '') + '">' +
+    x[0] + ' ' + (x[1] > 0 ? '▲' : x[1] < 0 ? '▼' : '•') + '</span>'
+  ).join('') + '<em class="mu"> ' + Math.max(u, d) + '/4 ' + T('conf2') + '</em>';
+}
+
+/* ---------- Chart ---------- */
+function chart(R) {
+  const c = $('#cv');
+  if (!c) return;
+  const x = c.getContext('2d');
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  const W = c.clientWidth || 320;
+  const Hh = 300;
+  c.width = W * dpr;
+  c.height = Hh * dpr;
+  x.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const N = 70;
+  const off = R.k.length - N;
+  const k = R.k.slice(-N);
+  const p = R.plan;
+  if (!k.length || !p) return;
+
+  let mx = Math.max(...k.map(a => a.h), p.sl, p.tps[0], p.lo, p.hi);
+  let mn = Math.min(...k.map(a => a.l), p.sl, p.tps[0], p.lo, p.hi);
+  const pad = (mx - mn) * 0.05;
+  mx += pad; mn -= pad;
+  const ch = Hh * 0.8;
+  const Y = v => (mx - v) / (mx - mn) * ch;
+  const cw = (W - 58) / N;
+  const X = i => Math.max(0, i) * cw;
+  const mv = Math.max(...k.map(a => a.v));
+
+  const bx = (lo, hi, i, col) => {
+    x.fillStyle = col;
+    x.fillRect(X(i - off), Y(hi), W - 58 - X(i - off), Math.max(2, Y(lo) - Y(hi)));
+  };
+  const ln = (v, col, t, da) => {
+    x.strokeStyle = col;
+    x.setLineDash(da ? [4, 4] : []);
+    x.beginPath();
+    x.moveTo(0, Y(v));
+    x.lineTo(W - 58, Y(v));
+    x.stroke();
+    x.setLineDash([]);
+    x.fillStyle = col;
+    x.font = '10px sans-serif';
+    x.fillText(t + ' ' + fp(v), W - 56, Y(v) + 3);
+  };
+
+  // Overlays
+  R.fg.forEach(g => bx(g.lo, g.hi, g.i - 2, '#4d8dff33'));
+  if (R.ob) bx(R.ob.lo, R.ob.hi, R.ob.i, R.ob.d > 0 ? '#20d6a033' : '#ff5a6e33');
+  bx(Math.min(p.lo, p.hi), Math.max(p.lo, p.hi), off, '#ffc85722');
+  if (R.ote) bx(R.ote[0], R.ote[1], off, '#b48cff22');
+
+  // Candles
+  k.forEach((a, i) => {
+    const u = a.c >= a.o;
+    const col = u ? '#20d6a0' : '#ff5a6e';
+    const cx = X(i) + cw / 2;
+    x.fillStyle = x.strokeStyle = col;
+    x.setLineDash([]);
+    x.beginPath();
+    x.moveTo(cx, Y(a.h));
+    x.lineTo(cx, Y(a.l));
+    x.stroke();
+    x.fillRect(X(i) + 1, Math.min(Y(a.o), Y(a.c)), cw - 2, Math.max(1, Math.abs(Y(a.o) - Y(a.c))));
+    x.globalAlpha = 0.4;
+    x.fillRect(X(i) + 1, Hh - a.v / mv * Hh * 0.17, cw - 2, a.v / mv * Hh * 0.17);
+    x.globalAlpha = 1;
+  });
+
+  // Lines
+  R.sup.forEach(s => ln(s.p, '#20d6a0', 'S', 1));
+  R.res.forEach(s => ln(s.p, '#ff5a6e', 'R', 1));
+  ln(p.sl, '#ff5a6e', 'SL');
+  ln(p.tps[0], '#20d6a0', 'TP1');
+  ln(R.last, '#8b97b8', 'Now', 1);
+  ln(R.vp.poc, '#b48cff', 'POC', 1);
+  R.eqh.forEach(v => ln(v, '#ffc857', 'EQH', 1));
+  R.eql.forEach(v => ln(v, '#ffc857', 'EQL', 1));
+  x.fillStyle = '#ffc857';
+  x.font = '10px sans-serif';
+  x.fillText('Entry ' + fp(p.e), 4, Y(p.e) - 3);
+}
+
+// Resize handler
+let resizeTimer;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (S.sel && S.res[S.sel + S.tf]) chart(S.res[S.sel + S.tf]);
+  }, 150);
+});
+
+/* ---------- Export chart PNG ---------- */
+function exportChartPNG() {
+  const c = $('#cv');
+  if (!c) return;
+  const a = document.createElement('a');
+  a.href = c.toDataURL('image/png');
+  a.download = `qubic-${bs(S.sel)}-${S.tf}.png`;
+  a.click();
+}
+
+async function shareChart() {
+  const c = $('#cv');
+  if (!c) return;
+  try {
+    c.toBlob(async blob => {
+      const file = new File([blob], `qubic-${bs(S.sel)}.png`, { type: 'image/png' });
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: 'Qubic', text: bs(S.sel) + ' ' + S.tf });
+      } else {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+        toast(T('copied'));
+      }
+    });
+  } catch (e) { toast('Error'); }
+}
+
+/* ---------- Show analysis ---------- */
+function showA(s) {
+  const R = S.res[s + S.tf];
+  if (!R || !R.plan) return;
+  const b = bs(s);
+  const p = R.plan;
+  const bl = R.bias > 0 ? 'long' : R.bias < 0 ? 'short' : 'neu';
+  const dn = x => x > 0 ? T('bull') : T('bear');
+  const sr = a => a.length
+    ? a.map(c => fp(c.p) + ' (' + c.n + 'x, vol ' + (c.v / c.n).toFixed(1) + 'x)').join('<br>')
+    : T('none2');
+
+  $('#ab').innerHTML = `
+    <div class="hd2">
+      ${logoHTML(b)}
+      <div><b>${b}/USDT</b><small>${T('perp')}</small></div>
+      <div class="pr">${fp(S.t[s] ? S.t[s].p : R.last)}</div>
+      <u class="star" data-w="${s}">${S.wl.includes(s) ? '★' : '☆'}</u>
+    </div>
+    <div class="tfs">${['5m','15m','30m','1h','4h','1d','1w'].map(f =>
+      `<button class="${f === S.tf ? 'on' : ''}" data-tf="${f}">${f}</button>`
+    ).join('')}</div>
+    <canvas id="cv"></canvas>
+    <div class="bias ${bl}"><span>${T(bl)}</span><em>${T('conf')} ${R.conf}%</em></div>
+    <button class="b2" data-al="${s}">${S.al[s] ? T('alon') : T('alset')}</button>
+
+    <div class="card">
+      <h4>${T('plan')} · ${p.d > 0 ? 'LONG' : 'SHORT'}</h4>
+      ${kv(T('entry'), fp(Math.min(p.lo, p.hi)) + ' – ' + fp(Math.max(p.lo, p.hi)))}
+      ${kv('Stop Loss', fp(p.sl), 'r')}
+      ${p.tps.map((v, i) => kv('TP' + (i + 1), fp(v), 'g')).join('')}
+      ${kv('R/R TP1·TP2·TP3', '1:1.5 · 1:2.5 · 1:' + ((p.tps[2] - p.e) * p.d / p.r).toFixed(1))}
+    </div>
+
+    <div class="card">
+      <h4>Indikator</h4>
+      ${kv(T('rsi'), R.rsi.toFixed(1) + (R.rsi > 70 ? ' · overbought' : R.rsi < 30 ? ' · oversold' : ''), R.rsi > 70 ? 'r' : R.rsi < 30 ? 'g' : '')}
+      ${kv(T('macd'), R.macd.h.toFixed(4) + (R.macd.h > 0 ? ' ▲' : ' ▼'), R.macd.h > 0 ? 'g' : 'r')}
+      ${kv(T('bb'), fp(R.bb.l) + ' · ' + fp(R.bb.m) + ' · ' + fp(R.bb.u))}
+      ${kv(T('ema'), '20: ' + fp(ema(R.k, 20).pop()) + ' · 50: ' + fp(ema(R.k, 50).pop()))}
+    </div>
+
+    <div class="card">
+      <h4>SMC · S/R · Volume</h4>
+      ${kv(T('bos'), R.bk ? (R.choch ? 'CHoCH ' : 'BOS ') + dn(R.bk.d) + ' @ ' + fp(R.bk.lvl) : T('none2'))}
+      ${kv('Order Block', R.ob ? dn(R.ob.d) + ' ' + fp(R.ob.lo) + '–' + fp(R.ob.hi) + ' · Q' + R.ob.q + '/3 · ' + R.ob.t + 'x' : T('none2'))}
+      ${kv('FVG', R.fg.length ? R.fg.map(g => dn(g.d) + ' ' + fp(g.lo) + '–' + fp(g.hi)).join('<br>') : T('none2'))}
+      ${kv('Liquidity Sweep', R.sw ? dn(R.sw.d) + ' @ ' + fp(R.sw.lvl) : T('none2'))}
+      ${kv(T('sup'), sr(R.sup), 'g')}
+      ${kv(T('res'), sr(R.res), 'r')}
+      ${kv('Volume', R.vr.toFixed(2) + 'x avg · ' + (R.buy * 100).toFixed(0) + '% ' + T('buy'))}
+      ${kv(T('pdz'), (R.last > R.pdz.eq ? 'Premium' : 'Discount') + ' · EQ ' + fp(R.pdz.eq))}
+      ${kv('EQH / EQL', (R.eqh.map(fp).join(', ') || '–') + ' / ' + (R.eql.map(fp).join(', ') || '–'))}
+      ${R.ote ? kv('OTE 62–79%', fp(R.ote[0]) + '–' + fp(R.ote[1])) : ''}
+      ${kv('POC · VAH · VAL', [R.vp.poc, R.vp.vah, R.vp.val].map(fp).join(' · '))}
+      ${kv('ADX', R.adx.toFixed(0) + ' · ' + T(R.adx < 20 ? 'rg1' : R.adx >= 25 ? 'rg2' : 'rg3'))}
+      ${R.nt.length ? '<p class="mu">' + R.nt.map(x => T(x)).join('<br>') + '</p>' : ''}
+      ${R.fr != null ? kv(T('fr'), R.fr.toFixed(4) + '%', Math.abs(R.fr) >= 0.05 ? 'y' : '') : ''}
+      ${R.oi != null ? kv(T('oi'), fv(R.oi) + ' USD') : ''}
+    </div>
+
+    <div class="card"><h4>${T('mtfh')}</h4><div id="mtf" class="mu">…</div></div>
+    <div class="card"><h4>${T('bt')}</h4>${btx(R)}</div>
+
+    <div class="card">
+      <h4>🔔 ${T('alh')}</h4>
+      <div class="f">
+        <input id="alv" type="number" step="any" placeholder="${T('alp')}" inputmode="decimal">
+        <button class="sm" data-a2="p">+ ${T('alp')}</button>
+      </div>
+      <button class="sm" data-a2="b">+ ${T('bosnew')}</button>
+      <button class="sm" data-a2="f">+ ${T('fext')}</button>
+      <div id="a2l"></div>
+    </div>
+
+    <button class="b2" data-jr="${s}">${T('jadd')}</button>
+    <button class="b2" id="expPngBtn">${T('exportPng')}</button>
+    <button class="b2" id="shareBtn">${T('share')}</button>
+    <button class="b2" id="paperBtn">${T('pentry')}</button>
+  `;
+
+  chart(R);
+  mtf(s);
+  a2l();
+  $('#ce').value = +fp(p.e);
+  $('#cs').value = +fp(p.sl);
+  $('#ct').value = +fp(p.tps[0]);
+  calc();
+
+  // Bind export/share/paper
+  $('#expPngBtn')?.addEventListener('click', exportChartPNG);
+  $('#shareBtn')?.addEventListener('click', shareChart);
+  $('#paperBtn')?.addEventListener('click', () => openPaper(S.sel, S.tf));
+}
+
+/* ---------- Calculator ---------- */
+function calc() {
+  const g = i => +$('#' + i).value;
+  const B = g('cb'), R = g('cr'), E = g('ce'), SL = g('cs'), TP = g('ct'), Lv = g('cl');
+  const o = $('#co');
+  if (!(B && R && E && SL && Lv) || E === SL || !isFinite(B) || !isFinite(E) || !isFinite(SL)) {
+    o.innerHTML = '';
+    return;
+  }
+  const lg = SL < E;
+  const rk = B * R / 100;
+  const ds = Math.abs(E - SL);
+  const q = rk / ds;
+  const nt = q * E;
+  const mg = nt / Lv;
+  const liq = E * (lg ? 1 - 1 / Lv + 0.005 : 1 + 1 / Lv - 0.005);
+  const rr = TP ? Math.abs(TP - E) / ds : 0;
+
+  o.innerHTML =
+    kv('Posisi', lg ? 'LONG' : 'SHORT', lg ? 'g' : 'r') +
+    kv(T('size'), q.toPrecision(4) + ' (' + nt.toFixed(2) + ' USDT)') +
+    kv(T('mg'), mg.toFixed(2) + ' USDT') +
+    kv(T('loss'), '-' + rk.toFixed(2) + ' USDT', 'r') +
+    (TP ? kv(T('prof'), '+' + (rr * rk).toFixed(2) + ' USDT', 'g') + kv('Risk/Reward', '1 : ' + rr.toFixed(2)) : '') +
+    kv(T('liq'), fp(liq)) +
+    ((lg ? liq >= SL : liq <= SL) ? '<p class="r">' + T('liqw') + '</p>' : '') +
+    (mg > B ? '<p class="r">' + T('mgw') + '</p>' : '');
+}
+
+/* ---------- Watchlist ---------- */
+async function wl() {
+  const b = $('#wb');
+  if (!S.wl.length) {
+    b.innerHTML = '<p class="mu" style="padding:30px;text-align:center">' + T('none') + '</p>';
+    return;
+  }
+  b.innerHTML = S.wl.map(s => `
+    <div class="card" data-s="${s}" id="w-${s}">
+      <div class="hd2">
+        ${logoHTML(bs(s))}
+        <div><b>${bs(s)}/USDT</b><small class="mu">${T('fetch')}…</small></div>
+        <u class="star" data-w="${s}">★</u>
+      </div>
+    </div>
+  `).join('');
+  st(T('fetch') + '…', 1);
+  for (let i = 0; i < S.wl.length && S.tab === 'w'; i += 3) {
+    await Promise.all(S.wl.slice(i, i + 3).map(async s => {
+      try {
+        const R = S.res[s + '1h'] || (S.res[s + '1h'] = analyze(await kl(s, '1h')));
+        const p = R.plan, t = S.t[s];
+        const bl = R.bias > 0 ? 'long' : R.bias < 0 ? 'short' : 'neu';
+        const e = $('#w-' + s);
+        if (e) e.innerHTML = `
+          <div class="hd2">
+            ${logoHTML(bs(s))}
+            <div><b>${bs(s)}/USDT</b><small class="${t && t.c >= 0 ? 'g' : 'r'}">${t ? fp(t.p) + ' · ' + (t.c >= 0 ? '+' : '') + t.c.toFixed(2) + '%' : ''}</small></div>
+            <u class="star" data-w="${s}">★</u>
+          </div>
+          <div class="bias ${bl}"><span>${T(bl)}</span><em>${R.conf}%</em></div>
+          ${kv(T('entry'), fp(Math.min(p.lo, p.hi)) + ' – ' + fp(Math.max(p.lo, p.hi)))}
+          ${kv('SL', fp(p.sl), 'r')}
+          ${kv('TP1', fp(p.tps[0]), 'g')}
+        `;
+      } catch {}
+    }));
+  }
+  st(T('ready'));
+}
+
+/* ---------- Scan ---------- */
+async function scan(ev) {
+  if (S.scanning) return;
+  S.scanning = true;
+  const a = Object.values(S.t).sort((x, y) => y.v - x.v).slice(0, 60).map(x => x.s);
+  let n = 0;
+  const nw = [];
+  st(T('scd') + ' 0/60…', 1);
+  for (let i = 0; i < a.length; i += 4) {
+    await Promise.all(a.slice(i, i + 4).map(async s => {
+      try {
+        const pv = S.res[s + '1h'];
+        const [k, X] = await Promise.all([kl(s, '1h'), ctx(s, '1h')]);
+        const R = analyze(k, X);
+        S.res[s + '1h'] = R;
+        if (ev && pv && R.bias && pv.bias !== R.bias && ok(R)) {
+          nw.push(bs(s) + ' ' + (R.bias > 0 ? '▲ LONG' : '▼ SHORT'));
+        }
+      } catch {}
+      n++;
+    }));
+    st(T('scd') + ' ' + n + '/' + a.length + '…', 1);
+    await new Promise(r => setTimeout(r, 150));
+  }
+  st(T('ready'));
+  draw();
+  if (nw.length) fire(T('newset') + ': ' + nw.slice(0, 5).join(', '));
+  S.scanning = false;
+}
+
+/* ---------- Cycle (alerts) ---------- */
+async function cycle() {
+  for (const a of S.a2.slice()) {
+    if (a.t === 'p') continue;
+    try {
+      if (a.t === 'f') {
+        const f = +(await jf('/api/v5/public/funding-rate?instId=' + a.s))[0].fundingRate * 100;
+        if (Math.abs(f) >= 0.05) {
+          fire(bs(a.s) + ' ' + T('fext') + ' ' + f.toFixed(4) + '%');
+          S.a2.splice(S.a2.indexOf(a), 1);
+        }
+      } else {
+        const R = analyze(await kl(a.s, a.f || '1h'));
+        if (R.bk && R.bk.d + '|' + R.bk.lvl !== a.v) {
+          fire(bs(a.s) + ' ' + T('bosnew') + ' ' + (R.bk.d > 0 ? '▲' : '▼') + ' ' + fp(R.bk.lvl));
+          S.a2.splice(S.a2.indexOf(a), 1);
+        }
+      }
+    } catch {}
+  }
+  sv('a2', S.a2);
+  if (S.auto) scan();
+}
+
+/* ---------- Alerts list ---------- */
+function a2l() {
+  const o = $('#a2l');
+  if (!o) return;
+  o.innerHTML = S.a2.map((a, i) => a.s !== S.sel ? '' : kv(
+    a.t === 'p' ? T('alp') + ' ' + (a.u ? '≥' : '≤') + ' ' + fp(a.v) :
+    a.t === 'b' ? T('bosnew') + ' ' + a.f :
+    T('fext'),
+    '<u class="x" data-ad="' + i + '">✕</u>'
+  )).join('');
+}
+
+/* ---------- chk (price alert) ---------- */
+function chk() {
+  const n0 = S.a2.length;
+  S.a2 = S.a2.filter(a => {
+    const t = S.t[a.s];
+    if (a.t !== 'p' || !t) return true;
+    if (a.u ? t.p >= a.v : t.p <= a.v) {
+      fire(bs(a.s) + ' ' + T('alp') + ' ' + fp(a.v) + ' (' + fp(t.p) + ')');
+      return false;
+    }
+    return true;
+  });
+  if (S.a2.length !== n0) sv('a2', S.a2);
+
+  // Zone entry alerts — pakai candle close (bukan ticker)
+  // Cek setiap 5 menit via cycle, di sini hanya harga ticker untuk respon cepat
+  for (const s in S.al) {
+    const t = S.t[s], z = S.al[s];
+    if (t && t.p >= z.lo && t.p <= z.hi) {
+      delete S.al[s];
+      store.set('al', S.al);
+      const m = bs(s) + ' ' + (z.d > 0 ? 'LONG' : 'SHORT') + ' · ' + T('alhit') + ' (' + fp(t.p) + ')';
+      fire(m);
+    }
+  }
+}
+
+/* ---------- Journal ---------- */
+function jrn() {
+  const j = S.jr;
+  const dn = j.filter(x => x.r != null);
+  const w = dn.filter(x => x.r > 0).length;
+  const tot = dn.reduce((a, x) => a + x.r, 0);
+  $('#js').textContent = dn.length
+    ? dn.length + ' trade · win ' + (w / dn.length * 100).toFixed(0) + '% · ' + (tot >= 0 ? '+' : '') + tot.toFixed(2) + 'R'
+    : '—';
+  $('#jl').innerHTML = j.map((x, i) => kv(
+    esc(bs(x.s)) + ' ' + (x.d > 0 ? 'L' : 'S') + ' ' + fp(x.e) + '/' + fp(x.sl) + '/' + fp(x.tp),
+    (x.r == null
+      ? '<button class="sm" data-j="' + i + '|1">TP</button> <button class="sm" data-j="' + i + '|-1">SL</button> <button class="sm" data-j="' + i + '|0">BE</button>'
+      : '<span class="' + (x.r > 0 ? 'g' : x.r < 0 ? 'r' : '') + '">' + (x.r > 0 ? '+' : '') + x.r.toFixed(2) + 'R</span>')
+    + ' <u class="x" data-j="' + i + '|d">✕</u>'
+  )).reverse().join('');
+}
+
+/* ---------- Sentiment ---------- */
+async function snt() {
+  const g = async u => { try { return await (await fetch(u)).json(); } catch { return null; } };
+  const [f, gl, tr] = await Promise.all([
+    g('https://api.alternative.me/fng/?limit=1'),
+    g('https://api.coingecko.com/api/v3/global'),
+    g('https://api.coingecko.com/api/v3/search/trending')
+  ]);
+  const a = f && f.data && f.data[0];
+  const d = gl && gl.data && gl.data.market_cap_percentage;
+  $('#snt').innerHTML =
+    kv(T('fg'), a ? esc(a.value) + ' · ' + esc(a.value_classification) : '–') +
+    kv(T('dom'), d && d.btc ? (+d.btc).toFixed(1) + '%' : '–') +
+    kv(T('trd'), tr && tr.coins ? tr.coins.slice(0, 7).map(c => esc(c.item.symbol)).join(', ') : '–');
+}
+
+/* ---------- Heatmap ---------- */
+function hmp() {
+  $('#hmp').innerHTML = Object.values(S.t)
+    .sort((x, y) => y.v - x.v)
+    .slice(0, 80)
+    .map(x => '<div data-s="' + x.s + '" style="background:' +
+      (x.c >= 0 ? 'rgba(32,214,160,' : 'rgba(255,90,110,') +
+      Math.min(0.9, 0.2 + Math.abs(x.c) / 8) + ')">' +
+      esc(x.b) + '<br>' + (x.c >= 0 ? '+' : '') + x.c.toFixed(1) + '%</div>')
+    .join('');
+}
+
+/* ---------- Paper trading ---------- */
+function openPaper(s, tf) {
+  const R = S.res[s + tf];
+  if (!R || !R.plan) return;
+  const p = R.plan;
+  const pos = {
+    id: Date.now(),
+    s, tf,
+    d: p.d,
+    e: p.e,
+    sl: p.sl,
+    tp: p.tps[0],
+    qty: 0,
+    t: Date.now()
+  };
+  S.paper.open.push(pos);
+  sv('paper', S.paper);
+  renderPaper();
+  toast('Paper: ' + bs(s) + ' ' + (p.d > 0 ? 'LONG' : 'SHORT') + ' @ ' + fp(p.e));
+}
+
+function renderPaper() {
+  const o = $('#paperList');
+  const stats = $('#paperStats');
+  if (!o) return;
+  if (!S.paper.open.length) {
+    o.innerHTML = '<span class="mu">' + T('pnone') + '</span>';
+  } else {
+    o.innerHTML = S.paper.open.map(p => {
+      const t = S.t[p.s];
+      const cur = t ? t.p : p.e;
+      const pnl = (cur - p.e) * p.d / p.e * 100;
+      const cls = pnl >= 0 ? 'g' : 'r';
+      return '<div class="paper-row">' +
+        '<span>' + esc(bs(p.s)) + ' ' + (p.d > 0 ? 'L' : 'S') + ' @ ' + fp(p.e) + '</span>' +
+        '<span class="' + cls + '">' + (pnl >= 0 ? '+' : '') + pnl.toFixed(2) + '%</span>' +
+        '<button class="sm" data-pclose="' + p.id + '">' + T('pclose') + '</button>' +
+        '</div>';
+    }).join('');
+  }
+  const hist = S.paper.hist;
+  const wins = hist.filter(h => h.pnl > 0).length;
+  const totPnl = hist.reduce((a, h) => a + h.pnl, 0);
+  stats.innerHTML = hist.length
+    ? 'Closed: ' + hist.length + ' · Win ' + (wins / hist.length * 100).toFixed(0) + '% · PnL ' + (totPnl >= 0 ? '+' : '') + totPnl.toFixed(2) + '%'
+    : '';
+}
+
+/* ---------- Multi-coin comparison ---------- */
+function renderCmpChips() {
+  const o = $('#cmpChips');
+  if (!o) return;
+  const top = Object.values(S.t).sort((x, y) => y.v - x.v).slice(0, 20);
+  o.innerHTML = top.map(x => {
+    const on = S.cmp.includes(x.s);
+    return '<span class="chip' + (on ? ' on' : '') + '" data-cmp="' + x.s + '">' + esc(x.b) + '</span>';
+  }).join('');
+}
+
+async function renderCmp() {
+  const o = $('#cmpOut');
+  if (!o) return;
+  if (S.cmp.length < 2) { o.textContent = 'Pilih 2–4 koin.'; return; }
+  o.innerHTML = '<div class="radar" style="width:40px;height:40px;margin:20px auto"></div>';
+  const results = await Promise.all(S.cmp.map(async s => {
+    try {
+      const R = S.res[s + '1h'] || (S.res[s + '1h'] = analyze(await kl(s, '1h')));
+      return { s, R };
+    } catch { return null; }
+  }));
+  o.innerHTML = results.filter(Boolean).map(({ s, R }) => {
+    const t = S.t[s];
+    const bl = R.bias > 0 ? 'long' : R.bias < 0 ? 'short' : 'neu';
+    return '<div class="card">' +
+      '<div class="hd2">' + logoHTML(bs(s)) +
+      '<div><b>' + esc(bs(s)) + '</b><small>' + (t ? fp(t.p) + ' · ' + (t.c >= 0 ? '+' : '') + t.c.toFixed(2) + '%' : '') + '</small></div>' +
+      '<div class="bias ' + bl + '" style="margin:0;padding:6px 10px"><span>' + T(bl) + '</span><em>' + R.conf + '%</em></div>' +
+      '</div>' +
+      kv('RSI', R.rsi.toFixed(1)) +
+      kv('ADX', R.adx.toFixed(0)) +
+      kv('Entry', fp(R.plan.e)) +
+      kv('R/R', '1:' + ((R.plan.tps[2] - R.plan.e) * R.plan.d / R.plan.r).toFixed(1)) +
+      '</div>';
+  }).join('');
+}
+
+/* ---------- Theme ---------- */
+function applyTheme() {
+  const d = document.documentElement;
+  if (autoTheme) {
+    const sys = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+    d.dataset.th = sys;
+  } else {
+    d.dataset.th = store.raw('th') || 'dark';
+  }
+  $('#thAuto').textContent = (autoTheme ? '✓ ' : '') + T('themeAuto');
+}
+
+function thm() {
+  autoTheme = false;
+  store.setRaw('thAuto', '0');
+  const d = document.documentElement;
+  const n = d.dataset.th === 'light' ? 'dark' : 'light';
+  d.dataset.th = n;
+  store.setRaw('th', n);
+  applyTheme();
+}
+
+/* ---------- Export/Import ---------- */
+function exp() {
+  const d = {};
+  ['wl', 'al', 'a2', 'jr', 'q', 'paper'].forEach(k => d[k] = store.get(k, null));
+  d.lang = lang;
+  d.th = store.raw('th');
+  d.thAuto = store.raw('thAuto');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(d, null, 2)], { type: 'application/json' }));
+  a.download = 'qubic-backup.json';
+  a.click();
+}
+
+function imp(i) {
+  const r = new FileReader();
+  const vs = x => x && /^[A-Z0-9-]{3,30}$/.test(x.s || x);
+  r.onload = () => {
+    try {
+      const d = JSON.parse(r.result);
+      if (d.wl) d.wl = d.wl.filter(vs);
+      if (d.a2) d.a2 = d.a2.filter(vs);
+      if (d.jr) d.jr = d.jr.filter(x => vs(x) && typeof x.e === 'number' && typeof x.sl === 'number' && typeof x.tp === 'number');
+      if (d.al) Object.keys(d.al).forEach(k => { if (!vs(k)) delete d.al[k]; });
+      if (d.paper && Array.isArray(d.paper.open)) d.paper.open = d.paper.open.filter(x => vs(x) && typeof x.e === 'number');
+      ['wl', 'al', 'a2', 'jr', 'q', 'paper'].forEach(k => { if (d[k] != null) store.set(k, d[k]); });
+      if (d.lang) store.setRaw('lang', d.lang);
+      if (d.th) store.setRaw('th', d.th);
+      if (d.thAuto) store.setRaw('thAuto', d.thAuto);
+      location.reload();
+    } catch { toast('Error'); }
+  };
+  r.readAsText(i.files[0]);
+}
+
+/* ---------- PWA manifest (inline via Blob) ---------- */
+function setupPWA() {
+  const manifest = {
+    name: 'Qubic — Futures Analyzer',
+    short_name: 'Qubic',
+    start_url: '.',
+    display: 'standalone',
+    background_color: '#0b1020',
+    theme_color: '#0b1020',
+    icons: [{
+      src: $('#ai').href,
+      sizes: '180x180',
+      type: 'image/png',
+      purpose: 'any'
+    }]
+  };
+  const blob = new Blob([JSON.stringify(manifest)], { type: 'application/manifest+json' });
+  $('#mf').href = URL.createObjectURL(blob);
+}
+
+let deferredPrompt = null;
+window.addEventListener('beforeinstallprompt', e => {
+  e.preventDefault();
+  deferredPrompt = e;
+});
+
+async function installPWA() {
+  if (!deferredPrompt) {
+    toast('Sudah terpasang atau belum bisa diinstall');
+    return;
+  }
+  deferredPrompt.prompt();
+  await deferredPrompt.userChoice;
+  deferredPrompt = null;
+}
+
+/* ---------- Keyboard shortcuts ---------- */
+function setupKbd() {
+  document.addEventListener('keydown', e => {
+    if (e.target.matches('input,textarea,select')) return;
+    const map = { '1': 'm', '2': 'a', '3': 'w', '4': 'k', '5': 'x' };
+    if (map[e.key]) { tab(map[e.key]); e.preventDefault(); }
+    else if (e.key === '/') { $('#q')?.focus(); e.preventDefault(); }
+    else if (e.key.toLowerCase() === 't') { thm(); e.preventDefault(); }
+    else if (e.key.toLowerCase() === 'r') { if (S.sel) loadA(); e.preventDefault(); }
+  });
+}
+
+/* ---------- Load analysis ---------- */
+async function loadA() {
+  const s = S.sel;
+  if (!s) return;
+  $('#ab').innerHTML = '<div class="radar"></div>';
+  st(T('fetch') + ' ' + s + ' ' + S.tf + '…', 1);
+  try {
+    const [k, fr, oi, X] = await Promise.all([
+      kl(s, S.tf),
+      jf('/api/v5/public/funding-rate?instId=' + s).catch(() => 0),
+      jf('/api/v5/public/open-interest?instType=SWAP&instId=' + s).catch(() => 0),
+      ctx(s, S.tf, 1)
+    ]);
+    X.fr = fr && fr[0] ? +fr[0].fundingRate * 100 : null;
+    const R = analyze(k, X);
+    R.fr = X.fr;
+    R.oi = oi && oi[0] ? +oi[0].oiUsd : null;
+    S.res[s + S.tf] = R;
+    if (S.sel === s) {
+      showA(s);
+      st(T('ready'));
+    }
+  } catch (e) {
+    $('#ab').innerHTML = '<p class="mu">' + T('err') + '</p>';
+    st(T('err'));
+  }
+}
+
+/* ---------- Tab navigation ---------- */
+function tab(n) {
+  S.tab = n;
+  $$('section').forEach(s => s.classList.toggle('on', s.id === n));
+  $$('nav button').forEach(b => b.classList.toggle('on', b.dataset.t === n));
+  scrollTo(0, 0);
+  if (n === 'w') wl();
+  if (n === 'x') { jrn(); hmp(); snt(); renderCmpChips(); renderCmp(); renderPaper(); }
+  if (n === 'k') { renderPaper(); }
+  if (n === 'a' && !S.sel) {
+    $('#ab').innerHTML = '<p class="mu" style="padding:30px;text-align:center">' + T('pick') + '</p>';
+  }
+}
+
+/* ---------- Event delegation ---------- */
+document.addEventListener('click', e => {
+  // Backtest deep
+  if (e.target.closest('[data-bd]')) { btd(); return; }
+  // Apply confidence filter
+  const cl = e.target.closest('[data-cal]');
+  if (cl) {
+    S.q = { ...S.q, on: 1, c: +cl.dataset.cal };
+    sv('q', S.q);
+    $('#qo').checked = true;
+    $('#qc').value = S.q.c;
+    cl.textContent = '✓';
+    return;
+  }
+  // Journal resolve
+  const jj = e.target.closest('[data-j]');
+  if (jj) {
+    const [i, v] = jj.dataset.j.split('|');
+    if (v === 'd') S.jr.splice(+i, 1);
+    else { const x = S.jr[+i]; x.r = v === '1' ? x.rr : +v; }
+    sv('jr', S.jr);
+    jrn();
+    return;
+  }
+  // Journal add
+  const jr = e.target.closest('[data-jr]');
+  if (jr) {
+    const R = S.res[jr.dataset.jr + S.tf], p = R.plan;
+    S.jr.push({ s: jr.dataset.jr, d: p.d, e: p.e, sl: p.sl, tp: p.tps[0], rr: Math.abs(p.tps[0] - p.e) / p.r, r: null });
+    sv('jr', S.jr);
+    jr.textContent = '✓';
+    return;
+  }
+  // Alert remove
+  const ad = e.target.closest('[data-ad]');
+  if (ad) { S.a2.splice(+ad.dataset.ad, 1); sv('a2', S.a2); a2l(); return; }
+  // Alert add
+  const a2 = e.target.closest('[data-a2]');
+  if (a2) {
+    const s = S.sel, t = a2.dataset.a2, R = S.res[s + S.tf];
+    if (t === 'p') {
+      const v = +$('#alv').value;
+      if (!v) return;
+      S.a2.push({ s, t, v, u: v > S.t[s].p });
+    } else if (t === 'b') {
+      S.a2.push({ s, t, f: S.tf, v: R.bk ? R.bk.d + '|' + R.bk.lvl : '0' });
+    } else S.a2.push({ s, t });
+    try { Notification.requestPermission(); } catch {}
+    sv('a2', S.a2);
+    a2l();
+    return;
+  }
+  // Zone alert toggle
+  const al = e.target.closest('[data-al]');
+  if (al) {
+    const s = al.dataset.al;
+    if (S.al[s]) delete S.al[s];
+    else {
+      const p = S.res[s + S.tf].plan;
+      S.al[s] = { lo: Math.min(p.lo, p.hi), hi: Math.max(p.lo, p.hi), d: p.d };
+      try { Notification.requestPermission(); } catch {}
+    }
+    store.set('al', S.al);
+    al.textContent = S.al[s] ? T('alon') : T('alset');
+    return;
+  }
+  // Star / watchlist
+  const w = e.target.closest('[data-w]');
+  if (w) {
+    const s = w.dataset.w, i = S.wl.indexOf(s);
+    i < 0 ? S.wl.push(s) : S.wl.splice(i, 1);
+    store.set('wl', S.wl);
+    w.textContent = i < 0 ? '★' : '☆';
+    if (S.tab === 'w') wl();
+    return;
+  }
+  // Timeframe
+  const f = e.target.closest('[data-tf]');
+  if (f) { S.tf = f.dataset.tf; loadA(); return; }
+  // Coin row
+  const r = e.target.closest('[data-s]');
+  if (r) { S.sel = r.dataset.s; tab('a'); loadA(); return; }
+  // Paper close
+  const pc = e.target.closest('[data-pclose]');
+  if (pc) {
+    const id = +pc.dataset.pclose;
+    const i = S.paper.open.findIndex(p => p.id === id);
+    if (i >= 0) {
+      const p = S.paper.open[i];
+      const t = S.t[p.s];
+      const cur = t ? t.p : p.e;
+      const pnl = (cur - p.e) * p.d / p.e * 100;
+      S.paper.hist.push({ ...p, cur, pnl, closed: Date.now() });
+      S.paper.open.splice(i, 1);
+      sv('paper', S.paper);
+      renderPaper();
+    }
+    return;
+  }
+  // Comparison chip
+  const cmp = e.target.closest('[data-cmp]');
+  if (cmp) {
+    const s = cmp.dataset.cmp;
+    const i = S.cmp.indexOf(s);
+    if (i >= 0) S.cmp.splice(i, 1);
+    else if (S.cmp.length < 4) S.cmp.push(s);
+    renderCmpChips();
+    renderCmp();
+    return;
+  }
+});
+
+/* ---------- Nav ---------- */
+$$('nav button').forEach(b => b.addEventListener('click', () => tab(b.dataset.t)));
+
+/* ---------- Language ---------- */
+function setL() {
+  document.documentElement.lang = lang;
+  $$('[data-k]').forEach(e => e.textContent = T(e.dataset.k));
+  $('#q').placeholder = T('search');
+  $('#lb').textContent = lang === 'id' ? '🇮🇩 ID' : '🇬🇧 EN';
+  $('#scnBtn').textContent = T('scn');
+  $('#more').textContent = T('more');
+  $('#disc').textContent = T('disc');
+  if (S.sel && S.res[S.sel + S.tf]) showA(S.sel);
+  if (S.tab === 'w') wl();
+  if (S.tab === 'x') { jrn(); snt(); renderCmpChips(); renderPaper(); }
+  $('#thAuto').textContent = (autoTheme ? '✓ ' : '') + T('themeAuto');
+  $('#pwaBtn').textContent = T('pwa');
+  $('#kbdBtn').textContent = T('kbd') + ' · ' + T('kbdHint');
+}
+
+$('#lb').addEventListener('click', () => {
+  lang = lang === 'id' ? 'en' : 'id';
+  store.setRaw('lang', lang);
+  setL();
+  draw();
+});
+
+/* ---------- Init inputs ---------- */
+$('#qo').checked = !!S.q.on;
+$('#qc').value = S.q.c;
+$('#qrr').value = S.q.rr;
+$('#qvv').value = S.q.v;
+$('#au').checked = !!S.auto;
+$('#pb').value = S.paper.bal;
+
+$('#qo').addEventListener('change', sq);
+$('#qc').addEventListener('input', sq);
+$('#qrr').addEventListener('input', sq);
+$('#qvv').addEventListener('input', sq);
+$('#au').addEventListener('change', sa);
+$('#cb').addEventListener('input', calc);
+$('#cr').addEventListener('input', calc);
+$('#ce').addEventListener('input', calc);
+$('#cs').addEventListener('input', calc);
+$('#ct').addEventListener('input', calc);
+$('#cl').addEventListener('input', calc);
+$('#more').addEventListener('click', () => { S.n += 50; draw(); });
+$('#scnBtn').addEventListener('click', () => scan(true));
+$('#thBtn').addEventListener('click', thm);
+$('#thAuto').addEventListener('click', () => {
+  autoTheme = !autoTheme;
+  store.setRaw('thAuto', autoTheme ? '1' : '0');
+  applyTheme();
+});
+$('#expBtn').addEventListener('click', exp);
+$('#impFile').addEventListener('change', e => imp(e.target));
+$('#pwaBtn').addEventListener('click', installPWA);
+$('#kbdBtn').addEventListener('click', () => toast(T('kbdHint')));
+$('#preset').addEventListener('click', () => {
+  S.paper = { bal: +$('#pb').value || 1000, open: [], hist: [] };
+  sv('paper', S.paper);
+  renderPaper();
+});
+
+function sq() {
+  S.q = { on: +$('#qo').checked, c: +$('#qc').value || 0, rr: +$('#qrr').value || 0, v: +$('#qvv').value || 0 };
+  sv('q', S.q);
+  draw();
+}
+function sa() {
+  S.auto = +$('#au').checked;
+  store.setRaw('auto', S.auto);
+  if (S.auto) try { Notification.requestPermission(); } catch {}
+}
+
+/* ---------- PWA icon ---------- */
+(() => {
+  const c = document.createElement('canvas');
+  c.width = c.height = 180;
+  const x = c.getContext('2d');
+  const g = x.createLinearGradient(0, 0, 180, 180);
+  g.addColorStop(0, '#4d8dff');
+  g.addColorStop(1, '#20d6a0');
+  x.fillStyle = g;
+  x.fillRect(0, 0, 180, 180);
+  x.fillStyle = '#0b1020';
+  x.font = 'bold 110px sans-serif';
+  x.textAlign = 'center';
+  x.fillText('Q', 90, 130);
+  $('#ai').href = c.toDataURL();
+  setupPWA();
+})();
+
+/* ---------- Theme system listener ---------- */
+matchMedia('(prefers-color-scheme: light)').addEventListener?.('change', () => {
+  if (autoTheme) applyTheme();
+});
+
+/* ---------- Apply initial theme ---------- */
+applyTheme();
+
+/* ---------- Init ---------- */
+setL();
+setupKbd();
+renderPaper();
+renderCmpChips();
+loadLogoMap().catch(() => {});
+boot();
+</script>
